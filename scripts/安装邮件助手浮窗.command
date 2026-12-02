@@ -2,7 +2,8 @@
 set -eu
 setopt pipefail
 umask 077
-cd -- "${0:A:h}"
+installer_path=${0:A}
+cd -- "${installer_path:h}"
 label="local.mailreadingassistant.inline"
 app="邮件助手浮窗.app"
 apps="$HOME/Applications"
@@ -14,7 +15,7 @@ fail() { print -ru2 -- "$1"; exit 1; }
 [[ -f "$app/Contents/Info.plist" && ! -L "$app" ]] || fail "请先完整解压安装包。"
 /bin/mkdir -p "$apps" "$agents"
 if [[ "${1:-}" != "--locked" ]]; then
-    exec /usr/bin/lockf -t 10 "$apps/.$label.install-lock" /bin/zsh "${0:A}" --locked
+    exec /usr/bin/lockf -t 10 "$apps/.$label.install-lock" /bin/zsh "$installer_path" --locked
 fi
 
 check_bundle() {
