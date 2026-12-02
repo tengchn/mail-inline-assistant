@@ -9,6 +9,18 @@ struct MailCardAnchor {
     let element: AXUIElement
     /// Visible part of this specific message body, in AppKit screen coordinates.
     let frame: CGRect
+    let documentID: UUID?
+
+    func matchesDocument(_ other: MailCardAnchor) -> Bool {
+        if documentID != nil || other.documentID != nil { return documentID == other.documentID }
+        return CFEqual(element, other.element)
+    }
+
+    /// Mail exposes a per-document x-webdoc UUID for its message WebKit view.
+    static func documentID(from rawURL: URL?) -> UUID? {
+        guard let url = rawURL, url.scheme?.lowercased() == "x-webdoc", let host = url.host else { return nil }
+        return UUID(uuidString: host)
+    }
 
     func buttonFrame(size: CGSize) -> CGRect? {
         MailAnchorLayout.button(in: frame, size: size)
@@ -171,7 +183,9 @@ enum MailAnchorSource {
                     }
                     if let visible = MailAnchorLayout.visiblePart(MailAnchorLayout.cocoa(area, primaryTop: primaryTop), on: screens),
                        visible.width >= 100, visible.height >= 26 {
-                    cards.append(MailCardAnchor(element: entry.element, frame: visible))
+                        let url = MailAX.value(entry.element, kAXURLAttribute) as? URL
+                        cards.append(MailCardAnchor(element: entry.element, frame: visible,
+                                                    documentID: MailCardAnchor.documentID(from: url)))
                     }
                 }
                 continue

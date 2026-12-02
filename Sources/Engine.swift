@@ -45,6 +45,7 @@ struct Selection: Decodable {
     let subject: String?
     let body: String?
     let message: String?
+    var messageID: String? = nil
 }
 
 enum Backend {

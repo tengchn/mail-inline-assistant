@@ -70,7 +70,7 @@ final class MailOverlayPanel: NSPanel {
 private final class InkButton: NSButton {
     enum Kind { case badge, primary, secondary, close }
     let kind: Kind
-    private let symbol: String?
+    var symbol: String?
     var actionBlock: () -> Void
     private var tracking: NSTrackingArea?
     private var hovering = false
@@ -235,10 +235,11 @@ final class MailResult {
     var apply: () -> Void = {}
     var close: () -> Void = {}
     var summarize: () -> Void = {}
+    var showTranslation: () -> Void = {}
     var recover: () -> Void = {}
     private var copyButton: InkButton!
     private var applyButton: InkButton!
-    private var summaryButton: InkButton!
+    private var readingButton: InkButton!
     private var recoveryButton: InkButton!
 
     init() {
@@ -275,9 +276,9 @@ final class MailResult {
 
         applyButton = InkButton("替换选中文字",kind:.primary,symbol:"arrow.turn.down.left") { [weak self] in self?.apply() }
         copyButton = InkButton("复制",kind:.secondary,symbol:"doc.on.doc") { [weak self] in self?.copy() }
-        summaryButton = InkButton("摘要",kind:.secondary,symbol:"text.alignleft") { [weak self] in self?.summarize() }
+        readingButton = InkButton("摘要",kind:.secondary,symbol:"text.alignleft") {}
         recoveryButton = InkButton("",kind:.primary,symbol:"arrow.up.forward") { [weak self] in self?.recover() }
-        for button in [summaryButton!, copyButton!, applyButton!, recoveryButton!] { actions.addArrangedSubview(button) }
+        for button in [readingButton!, copyButton!, applyButton!, recoveryButton!] { actions.addArrangedSubview(button) }
         actions.spacing = 7; actions.orientation = .horizontal; actions.detachesHiddenViews = true
         let headerLabels = NSStackView(views:[title, source])
         headerLabels.orientation = .vertical; headerLabels.alignment = .leading; headerLabels.spacing = 3
@@ -321,7 +322,8 @@ final class MailResult {
     }
 
     func show(title label: String, detail: String, text: String, processing: Bool = false,
-              copyable: Bool = false, replaceable: Bool = false, canSummarize: Bool = false, recovery: String? = nil) {
+              copyable: Bool = false, replaceable: Bool = false, canSummarize: Bool = false,
+              canShowTranslation: Bool = false, recovery: String? = nil) {
         title.stringValue = label
         source.stringValue = detail
         source.toolTip = detail
@@ -339,12 +341,20 @@ final class MailResult {
         output.scrollRangeToVisible(NSRange(location:0,length:0))
         copyButton.isHidden = !copyable
         applyButton.isHidden = !replaceable
-        summaryButton.isHidden = !canSummarize
+        readingButton.title = canShowTranslation ? "查看译文" : "摘要"
+        readingButton.symbol = canShowTranslation ? "character.bubble" : "text.alignleft"
+        readingButton.setAccessibilityLabel(readingButton.title)
+        readingButton.actionBlock = { [weak self] in
+            if canShowTranslation { self?.showTranslation() } else { self?.summarize() }
+        }
+        readingButton.invalidateIntrinsicContentSize()
+        readingButton.needsDisplay = true
+        readingButton.isHidden = !(canSummarize || canShowTranslation)
         recoveryButton.title = recovery ?? ""
         recoveryButton.setAccessibilityLabel(recovery ?? "")
         recoveryButton.invalidateIntrinsicContentSize()
         recoveryButton.isHidden = recovery == nil
-        let hasActions = copyable || replaceable || canSummarize || recovery != nil
+        let hasActions = copyable || replaceable || !readingButton.isHidden || recovery != nil
         actions.isHidden = !hasActions
         card.footerHeight = hasActions ? 46 : 0
         footerSpace.constant = -(card.footerHeight + 13)

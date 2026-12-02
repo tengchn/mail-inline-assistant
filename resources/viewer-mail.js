@@ -2,7 +2,7 @@ ObjC.import('AppKit');
 
 function run(args) {
     function reply(ok, value) {
-        return JSON.stringify(ok ? {ok: true, subject: value.subject, body: value.body}
+        return JSON.stringify(ok ? {ok: true, subject: value.subject, body: value.body, messageID: value.messageID}
                                  : {ok: false, message: value});
     }
     try {
@@ -30,7 +30,9 @@ function run(args) {
         const after = viewer.selectedMessages();
         if (mail.windows[0].id() !== winID || after.length !== 1 || after[0].id() !== originalID)
             return reply(false, '你已切换邮件，请点新邮件上的翻译按钮。');
-        return reply(true, {subject: subject, body: body});
+        const messageID = (typeof originalID === 'string' && originalID.length) || Number.isSafeInteger(originalID)
+            ? String(originalID) : undefined;
+        return reply(true, {subject: subject, body: body, messageID: messageID});
     } catch (e) {
         const number = Number(e.errorNumber || e.number);
         if (number === -1743 || number === -1744)

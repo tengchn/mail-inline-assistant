@@ -115,13 +115,25 @@ enum ComposeRewrite {
     }
 
     static func capture() throws -> ComposeSelection {
+        guard let selection = try currentSelection(in: nil) else { throw ComposeEditError(selectBody) }
+        return selection
+    }
+
+    /// A nil result allows showing the last preview in this draft without a replacement action.
+    static func captureIfSelected(in window: AXUIElement) throws -> ComposeSelection? {
+        try currentSelection(in: window)
+    }
+
+    private static func currentSelection(in expectedWindow: AXUIElement?) throws -> ComposeSelection? {
         guard AXIsProcessTrusted() else { throw ComposeEditError("请在「系统设置 → 隐私与安全性 → 辅助功能」中允许邮件助手访问，然后重试。") }
         guard let mail = NSRunningApplication.runningApplications(withBundleIdentifier: mailID).first,
               let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               foreground == mail.processIdentifier || foreground == getpid() else { throw ComposeEditError(selectBody) }
         let app = AXUIElementCreateApplication(mail.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 1)
-        guard let window = element(app, kAXFocusedWindowAttribute), let focus = element(app, kAXFocusedUIElementAttribute) else { throw ComposeEditError(selectBody) }
+        guard let window = element(app, kAXFocusedWindowAttribute),
+              expectedWindow.map({ CFEqual($0, window) }) ?? true else { throw ComposeEditError(selectBody) }
+        guard let focus = element(app, kAXFocusedUIElementAttribute) else { return nil }
         var chain = [AXUIElement]()
         var next: AXUIElement? = focus
         while let node = next, chain.count < 24, !CFEqual(node, window), !chain.contains(where: { CFEqual($0, node) }) {
@@ -135,17 +147,18 @@ enum ComposeRewrite {
         let hasBodyID = hasNativeBodyID(roles, identifiers: ids)
         let windowID = (attribute(window, kAXIdentifierAttribute) as? String ?? "").lowercased().replacingOccurrences(of: " ", with: "")
         let hasComposeWindow = windowID.contains("composewindow")
-        guard !excludesBody(roles, identifiers: ids),
-              hasBodyID || hasComposeWindow || hasComposeControls(window) else { throw ComposeEditError(selectBody) }
+        guard hasBodyID || hasComposeWindow || hasComposeControls(window) else { throw ComposeEditError(selectBody) }
+        guard !excludesBody(roles, identifiers: ids) else { return nil }
         for (index, editor) in chain.enumerated() where roles[index] == kAXTextAreaRole || roles[index] == "AXWebArea" {
             let editable = (attribute(editor, "AXEditable") as? Bool) == true || isSettable(editor, kAXSelectedTextAttribute) || isSettable(editor, kAXValueAttribute)
             // The body is Mail's WebKit document. Compose-window proof above excludes received mail.
             guard hasBodyID || editable || roles[index] == "AXWebArea" else { continue }
-            guard let value = selected(editor), !value.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            guard let value = selected(editor) else { continue }
+            guard !value.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ComposeEditError(selectBody) }
             guard !value.text.contains("\u{FFFC}") else { throw ComposeEditError("选区含有附件或内嵌对象。请只选中文字，再点「Run」。") }
             return ComposeSelection(text: value.text, pid: mail.processIdentifier, window: window, editor: editor, position: value.position)
         }
-        throw ComposeEditError(selectBody)
+        return nil
     }
 
     static func replacementText(_ preview: String, for original: String) throws -> String {

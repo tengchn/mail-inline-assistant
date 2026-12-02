@@ -11,13 +11,13 @@ struct InlineTarget {
               isCompose == other.isCompose, anchor.selectedRows.count == other.anchor.selectedRows.count,
               zip(anchor.selectedRows, other.anchor.selectedRows).allSatisfy({ CFEqual($0, $1) }) else { return false }
         switch (card, other.card) {
-        case let (a?, b?): return CFEqual(a.element, b.element)
+        case let (a?, b?): return a.matchesDocument(b)
         case (nil, nil): return true
         default: return false
         }
     }
     func isPresent(in window: MailWindowAnchor) -> Bool {
-        let liveCard = card.flatMap { selected in window.cards.first { CFEqual($0.element, selected.element) } }
+        let liveCard = card.flatMap { selected in window.cards.first { $0.matchesDocument(selected) } }
         if card == nil && !isCompose && !window.cards.isEmpty { return false }
         return matches(InlineTarget(anchor:window, card:liveCard))
     }
@@ -31,7 +31,7 @@ struct InlineTarget {
     }
 }
 
-private func selectedViewerText(window: CGRect, primaryTop: CGFloat) throws -> (String, String) {
+private func selectedViewerText(window: CGRect, primaryTop: CGFloat) throws -> MailInput {
     guard let url = Bundle.main.url(forResource: "viewer-mail", withExtension: "js") else {
         throw ReaderError("缺少邮件读取组件。")
     }
@@ -47,7 +47,7 @@ private func selectedViewerText(window: CGRect, primaryTop: CGFloat) throws -> (
         throw ReaderError("未能读取邮件，请重新选中这一封再试。")
     }
     guard selected.ok, let body = selected.body else { throw ReaderError(selected.message ?? "请单独选中一封邮件。") }
-    return (selected.subject ?? "", body)
+    return MailInput(subject:selected.subject ?? "", body:body, messageID:selected.messageID)
 }
 
 final class MailOverlay: NSObject, NSApplicationDelegate {
@@ -62,9 +62,14 @@ final class MailOverlay: NSObject, NSApplicationDelegate {
     private var tracking = false
     private var requestID: UUID?
     private var displayedChip: UUID?
-    private var selection: (subject: String, body: String)?
-    private var output = ""
-    private var replace: ((String) throws -> Void)?
+    private let history = ResultHistory()
+    private var displayedRecord: MailRecord?
+    private var displayedTask: MailTask?
+    private var draftSelection: ComposeSelection?
+    private var displayedAnswer: String? {
+        guard let task = displayedTask else { return nil }
+        return displayedRecord?.answers[task]
+    }
     private var outsideClick: Any?
     private var helperActivatedAt: TimeInterval = 0
     private var paused: Bool {
@@ -99,22 +104,20 @@ final class MailOverlay: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
         result.close = { [weak self] in self?.dismiss() }
         result.copy = { [weak self] in
-            guard let self, !self.output.isEmpty else { return }
-            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(self.output, forType:.string)
+            guard let self, let answer = self.displayedAnswer else { return }
+            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(answer, forType:.string)
             self.result.setDetail("已复制")
         }
         result.apply = { [weak self] in
-            guard let self, let action = self.replace, !self.output.isEmpty else { return }
-            do { try action(self.output); self.dismiss() }
-            catch { self.replace = nil
-                self.result.show(title:"润色预览", detail:error.localizedDescription, text:self.output, copyable:true)
+            guard let self, let original = self.draftSelection, let answer = self.displayedAnswer else { return }
+            do { try ComposeRewrite.apply(answer, to:original); self.dismiss() }
+            catch {
+                self.draftSelection = nil
+                self.result.show(title:"润色预览", detail:error.localizedDescription, text:answer, copyable:true)
             }
         }
-        result.summarize = { [weak self] in
-            guard let self, let selected = self.selection, let id = self.displayedChip,
-                  let chip = self.chips.first(where:{$0.id == id}) else { return }
-            self.perform(.summarize, chip:chip, cached:selected)
-        }
+        result.summarize = { [weak self] in self?.switchReadingTask(to:.summarize) }
+        result.showTranslation = { [weak self] in self?.switchReadingTask(to:.translate) }
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(self, selector:#selector(activationChanged), name:NSWorkspace.didActivateApplicationNotification, object:nil)
         ws.addObserver(self, selector:#selector(activationChanged), name:NSWorkspace.activeSpaceDidChangeNotification, object:nil)
@@ -200,7 +203,7 @@ final class MailOverlay: NSObject, NSApplicationDelegate {
                 chip = previous.remove(at:i); chip.target = target
             } else {
                 chip = MailChip(target:target) { [weak self] chip in
-                    self?.perform(chip.target.isCompose ? .rewrite : .translate, chip:chip)
+                    self?.perform(nil, chip:chip)
                 }
             }
             if chip.panel.frame != frame { chip.panel.setFrame(frame, display:true) }
@@ -215,7 +218,7 @@ final class MailOverlay: NSObject, NSApplicationDelegate {
         }
     }
     private func dismiss() {
-        requestID = nil; displayedChip = nil; replace = nil; selection = nil; output = ""
+        requestID = nil; displayedChip = nil; displayedRecord = nil; displayedTask = nil; draftSelection = nil
         result.recover = {}
         result.panel.orderOut(nil)
         result.show(title:"", detail:"", text:"")
@@ -228,13 +231,19 @@ final class MailOverlay: NSObject, NSApplicationDelegate {
         return requestID == id && displayedChip == chip.id && chips.contains(where:{$0.id == chip.id}) &&
             NSWorkspace.shared.frontmostApplication?.processIdentifier == chip.target.anchor.pid
     }
-    private func perform(_ task: MailTask, chip: MailChip, cached: (subject:String,body:String)? = nil) {
+    private func switchReadingTask(to task: MailTask) {
+        guard let record = displayedRecord, let chip = chips.first(where: { $0.id == displayedChip }) else { return }
+        perform(task, chip:chip, expected:record)
+    }
+
+    // A logo click restores the last view. A footer action explicitly chooses translation or summary.
+    private func perform(_ requested: MailTask?, chip: MailChip, expected: MailRecord? = nil) {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
            let mail = NSRunningApplication(processIdentifier:chip.target.anchor.pid), mail.bundleIdentifier == "com.apple.mail" {
             guard mail.activate(options:.activateIgnoringOtherApps) else { return }
             DispatchQueue.main.asyncAfter(deadline:.now() + 0.15) {
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == mail.processIdentifier {
-                    self.perform(task, chip:chip, cached:cached)
+                    self.perform(requested, chip:chip, expected:expected)
                 }
             }
             return
@@ -243,55 +252,93 @@ final class MailOverlay: NSObject, NSApplicationDelegate {
         dismiss()
         let request = UUID()
         requestID = request; displayedChip = chip.id
-        let route = backend, target = chip.target, primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let target = chip.target
+        let task = requested ?? (target.isCompose ? .rewrite : .translate)
         result.show(title:task.title, detail:"正在读取…", text:"", processing:true)
         result.position(below:chip.panel.frame, within:target.anchor.frame)
-        var rewriteText: String?
-        if task == .rewrite {
+
+        if target.isCompose {
             do {
-                let original = try ComposeRewrite.capture()
-                rewriteText = original.text
-                if original.canReplace { replace = { try ComposeRewrite.apply($0, to:original) } }
-            } catch { fail(error, task:task); return }
+                if let original = try ComposeRewrite.captureIfSelected(in:target.anchor.window) {
+                    draftSelection = original
+                    let record = history.record(for:target, input:MailInput(subject:"", body:original.text))
+                    present(record, task:.rewrite)
+                } else if let previous = history.latestDraft(in:target) {
+                    present(previous, task:.rewrite)
+                } else {
+                    throw ReaderError("请在 Mail 的写信窗口中选中要润色的正文，再点「Run」。")
+                }
+            } catch { fail(error, task:.rewrite) }
+            return
         }
-        let draft = rewriteText
+
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
         DispatchQueue.global(qos:.userInitiated).async {
             do {
                 guard let now = MailAnchorSource.snapshot(), target.isPresent(in:now) else {
-                    throw ReaderError("邮件窗口或选区已改变。请重新点选要处理的内容。")
+                    throw ReaderError("邮件窗口已改变。请重新点选要处理的邮件。")
                 }
-                let source: (subject:String,body:String)
-                if let cached { source = cached }
-                else if let draft { source = ("", draft) }
-                else if let card = target.card { source = ("", try MailCardText.read(from:card.element)) }
-                else { source = try selectedViewerText(window:now.frame, primaryTop:primaryTop) }
+                let input: MailInput
+                if let card = target.card {
+                    input = MailInput(subject:"", body:try MailCardText.read(from:card.element))
+                } else {
+                    input = try selectedViewerText(window:now.frame, primaryTop:primaryTop)
+                }
                 guard let afterRead = MailAnchorSource.snapshot(), target.isPresent(in:afterRead) else {
                     throw ReaderError("你已切换窗口或邮件，请在要处理的内容旁再点一次。")
                 }
-                let excerpt = source.subject.isEmpty ? String(source.body.prefix(100)).split(whereSeparator:{$0.isWhitespace}).joined(separator:" ") : source.subject
                 DispatchQueue.main.async {
                     guard self.current(request, chip:chip) else { return }
-                    self.selection = source
-                    self.result.show(title:task.title, detail:"正在通过 ChatGPT 处理…", text:excerpt, processing:true)
-                    DispatchQueue.global(qos:.userInitiated).async {
-                        let answer = Result { try processText(task:task, subject:source.subject, body:source.body, backend:route) }
-                        DispatchQueue.main.async {
-                            guard self.current(request, chip:chip) else { return }
-                            switch answer {
-                            case .success(let text):
-                                self.output = text
-                                self.result.show(title:task == .translate ? "中文译文" : task.title, detail:excerpt, text:text,
-                                                 copyable:true, replaceable:self.replace != nil, canSummarize:task == .translate)
-                            case .failure(let error): self.fail(error, task:task)
-                            }
-                        }
+                    if let expected, !expected.matches(target, input:input) {
+                        self.fail(ReaderError("邮件内容已改变，请重新点击「译」。"), task:task)
+                        return
                     }
+                    let record = self.history.record(for:target, input:input)
+                    self.present(record, task:requested ?? record.preferred)
                 }
             } catch {
                 DispatchQueue.main.async { if self.current(request, chip:chip) { self.fail(error, task:task) } }
             }
         }
     }
+
+    private func present(_ record: MailRecord, task: MailTask) {
+        displayedRecord = record; displayedTask = task; record.preferred = task
+        if let text = record.answers[task] {
+            render(text, record:record, task:task)
+            return
+        }
+        result.show(title:task.title, detail:"正在通过 ChatGPT 处理…", text:record.input.excerpt, processing:true)
+        guard record.pending.insert(task).inserted else { return }
+        let route = backend
+        DispatchQueue.global(qos:.userInitiated).async {
+            let answer = Result { try processText(task:task, subject:record.input.subject, body:record.input.body, backend:route) }
+            DispatchQueue.main.async {
+                record.pending.remove(task)
+                if case .success(let text) = answer { record.answers[task] = text }
+                else if task == .summarize, record.preferred == task { record.preferred = .translate }
+                self.history.trim()
+                guard self.displayedRecord === record, self.displayedTask == task,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == record.target.anchor.pid else { return }
+                switch answer {
+                case .success(let text): self.render(text, record:record, task:task)
+                case .failure(let error): self.fail(error, task:task)
+                }
+            }
+        }
+    }
+
+    private func render(_ text: String, record: MailRecord, task: MailTask) {
+        let previewOnly = task == .rewrite && draftSelection == nil
+        let detail = previewOnly ? "上次的润色结果 · 重新选中原文即可替换" : record.input.excerpt
+        result.show(title:task == .translate ? "中文译文" : task.title, detail:detail, text:text,
+                    copyable:true, replaceable:draftSelection?.canReplace == true,
+                    canSummarize:task == .translate, canShowTranslation:task == .summarize)
+        if let chip = chips.first(where: { $0.id == displayedChip }) {
+            result.position(below:chip.panel.frame, within:chip.target.anchor.frame)
+        }
+    }
+
     private func fail(_ error: Error, task: MailTask) {
         var actionLabel: String?
         if let failure = error as? ReaderError {
